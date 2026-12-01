@@ -1,0 +1,4 @@
+timestamp,site_id,airTemperature,cloudCoverage,dewTemperature,precipDepth1HR,precipDepth6HR,seaLvlPressure,windDirection,windSpeed
+2016-01-01 00:00:00,Eagle,10,9,5,-1,,1000,10,1
+2016-01-01 00:00:00,Eagle,11,0,5,0,,1000,10,1
+2016-01-01 02:00:00,Eagle,10,0,5,0,,1000,10,1

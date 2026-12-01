@@ -1,0 +1,3 @@
+building_id,site_id,primaryspaceusage,sub_primaryspaceusage,sqm,sqft,timezone,electricity,yearbuilt
+Eagle_office_Ada,Eagle,Office,Office,100,100,US/Eastern,Yes,1990
+Eagle_missing,Eagle,Office,Office,100,1076.3915,US/Eastern,Yes,1991
