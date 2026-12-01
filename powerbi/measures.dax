@@ -1,0 +1,41 @@
+Latest run id =
+CALCULATE (
+    MAX ( pipeline_run[run_id] ),
+    pipeline_run[status] = "success"
+)
+
+Run score =
+CALCULATE (
+    MAX ( pipeline_run[run_score] ),
+    pipeline_run[run_id] = [Latest run id]
+)
+
+Quarantined rows =
+CALCULATE (
+    MAX ( pipeline_run[rows_quarantine] ),
+    pipeline_run[run_id] = [Latest run id]
+)
+
+Total kWh =
+SUM ( fact_electricity[reading_value] )
+
+Hours observed =
+CALCULATE (
+    COUNTROWS ( fact_electricity ),
+    NOT ISBLANK ( fact_electricity[reading_value] )
+)
+
+kWh per observed hour =
+DIVIDE ( [Total kWh], [Hours observed] )
+
+Intensity =
+DIVIDE ( [kWh per observed hour], SELECTEDVALUE ( dim_building[sqm] ) )
+
+Fail rate =
+DIVIDE ( SUM ( rule_result[failed_count] ), SUM ( rule_result[tested_count] ) )
+
+Anomaly share =
+DIVIDE (
+    CALCULATE ( COUNTROWS ( fact_electricity ), fact_electricity[anomaly_iqr] = TRUE ),
+    COUNTROWS ( fact_electricity )
+)
