@@ -1,0 +1,212 @@
+"""Measure the local BDG2 files and write docs/profile.md. Counts come from this run."""
+
+import csv
+import math
+import os
+from collections import Counter
+from datetime import datetime, timedelta
+from pathlib import Path
+
+from src.db import ROOT
+
+
+def blank(value: str) -> bool:
+    return value is None or value.strip() == ""
+
+
+def percentile(sorted_values: list[float], p: float) -> float:
+    if not sorted_values:
+        return float("nan")
+    k = (len(sorted_values) - 1) * p
+    lo = math.floor(k)
+    hi = math.ceil(k)
+    if lo == hi:
+        return sorted_values[lo]
+    return sorted_values[lo] * (hi - k) + sorted_values[hi] * (k - lo)
+
+
+def expected_hours() -> set[str]:
+    hours = set()
+    cursor = datetime(2016, 1, 1)
+    end = datetime(2017, 12, 31, 23)
+    while cursor <= end:
+        hours.add(cursor.strftime("%Y-%m-%d %H:%M:%S"))
+        cursor += timedelta(hours=1)
+    return hours
+
+
+def main() -> None:
+    data = Path(os.environ.get("BDG2_DATA", Path.home() / ".cache" / "bdg2-inspect"))
+    meta_path = data / "metadata.csv"
+    weather_path = data / "weather.csv"
+    elec_path = data / "electricity.csv"
+    with meta_path.open(newline="") as handle:
+        meta_reader = csv.DictReader(handle)
+        meta_fields = list(meta_reader.fieldnames or [])
+        meta = list(meta_reader)
+    nulls = {field: sum(1 for row in meta if blank(row[field])) for field in meta_fields}
+    sites = Counter(row["site_id"] for row in meta)
+    zones = Counter(row["timezone"] for row in meta)
+    by_id = {row["building_id"]: row for row in meta}
+    ratios = []
+    for row in meta:
+        if row["sqm"] and row["sqft"] and float(row["sqm"]) != 0:
+            ratios.append(float(row["sqft"]) / float(row["sqm"]))
+    elec_flags = Counter(row["electricity"] if not blank(row["electricity"]) else "<blank>" for row in meta)
+
+    with elec_path.open(newline="") as handle:
+        reader = csv.reader(handle)
+        header = next(reader)
+        buildings = header[1:]
+        n_rows = 0
+        null_c = [0] * len(buildings)
+        zero_c = [0] * len(buildings)
+        neg_c = 0
+        bad_c = 0
+        timestamps = []
+        bad_ts = 0
+        off_hour = 0
+        for row in reader:
+            n_rows += 1
+            timestamps.append(row[0])
+            try:
+                parsed = datetime.strptime(row[0], "%Y-%m-%d %H:%M:%S")
+                if parsed.minute or parsed.second:
+                    off_hour += 1
+            except ValueError:
+                bad_ts += 1
+            for index, value in enumerate(row[1:]):
+                if blank(value):
+                    null_c[index] += 1
+                    continue
+                try:
+                    number = float(value)
+                except ValueError:
+                    bad_c += 1
+                    continue
+                if number == 0:
+                    zero_c[index] += 1
+                elif number < 0:
+                    neg_c += 1
+        # non-numeric would have raised; count stays 0 unless we catch
+    rates = sorted(count / n_rows for count in null_c)
+    got = set(timestamps)
+    expected = expected_hours()
+    meters_per_site = Counter()
+    for building in buildings:
+        meters_per_site[by_id[building]["site_id"] if building in by_id else "<NO_META>"] += 1
+
+    weather_rows = 0
+    weather_nulls: Counter = Counter()
+    weather_sites: Counter = Counter()
+    dup_keys = 0
+    seen = set()
+    weather_min = {}
+    weather_max = {}
+    numeric_cols = [
+        "airTemperature", "cloudCoverage", "dewTemperature", "precipDepth1HR",
+        "precipDepth6HR", "seaLvlPressure", "windDirection", "windSpeed",
+    ]
+    precip_neg = Counter()
+    cloud_values = Counter()
+    with weather_path.open(newline="") as handle:
+        for row in csv.DictReader(handle):
+            weather_rows += 1
+            for key, value in row.items():
+                if blank(value):
+                    weather_nulls[key] += 1
+            key = (row["site_id"], row["timestamp"])
+            if key in seen:
+                dup_keys += 1
+            seen.add(key)
+            weather_sites[row["site_id"]] += 1
+            if row["cloudCoverage"].strip():
+                cloud_values[row["cloudCoverage"].strip()] += 1
+            for column in ("precipDepth1HR", "precipDepth6HR"):
+                if row[column].strip():
+                    number = float(row[column])
+                    if number < 0:
+                        precip_neg[column] += 1
+            for column in numeric_cols:
+                if not row[column].strip():
+                    continue
+                number = float(row[column])
+                weather_min[column] = number if column not in weather_min else min(weather_min[column], number)
+                weather_max[column] = number if column not in weather_max else max(weather_max[column], number)
+
+    lines = [
+        "# BDG2 profile",
+        "",
+        "Generated by `python -m src.profile` from the files in `BDG2_DATA`. Every count below was computed in that run.",
+        "",
+        f"Data directory: `{data}`",
+        "",
+        "## Files",
+        "",
+        f"- metadata.csv: {meta_path.stat().st_size} bytes, {len(meta)} rows, {len(meta_fields)} columns",
+        f"- weather.csv: {weather_path.stat().st_size} bytes, {weather_rows} rows",
+        f"- electricity.csv: {elec_path.stat().st_size} bytes, {n_rows} rows, {len(header)} columns",
+        "",
+        "## Metadata",
+        "",
+        "Columns: " + ", ".join(f"`{field}`" for field in meta_fields),
+        "",
+        f"- Distinct building_id: {len(by_id)} (duplicate rows: {len(meta) - len(by_id)})",
+        f"- Sites: {len(sites)}",
+        f"- Null building_id / site_id / sqm / sqft / timezone: {nulls['building_id']} / {nulls['site_id']} / {nulls['sqm']} / {nulls['sqft']} / {nulls['timezone']}",
+        f"- Null primaryspaceusage: {nulls['primaryspaceusage']}",
+        f"- sqft/sqm min {min(ratios):.5f}, median {percentile(sorted(ratios), 0.5):.5f}, max {max(ratios):.5f}",
+        f"- electricity flag: {dict(elec_flags)}",
+        f"- timezones: {dict(zones)}",
+        "",
+        "## Electricity",
+        "",
+        f"- Timestamp min {min(timestamps)}, max {max(timestamps)}",
+        f"- Bad timestamps: {bad_ts}. Off-hour timestamps: {off_hour}. Duplicate timestamps: {n_rows - len(got)}",
+        f"- Missing hours versus 2016-01-01 through 2017-12-31 hourly: {len(expected - got)}. Extra hours: {len(got - expected)}",
+        f"- Negative cells: {neg_c}. Non-numeric cells: {bad_c}. Zero cells: {sum(zero_c)}. Null cells: {sum(null_c)}",
+        f"- Null rate min {rates[0]:.6f}, median {percentile(rates, 0.5):.6f}, p90 {percentile(rates, 0.9):.6f}, max {rates[-1]:.6f}",
+        f"- Meters entirely null: {sum(1 for count in null_c if count == n_rows)}",
+        f"- Columns missing from metadata: {sum(1 for building in buildings if building not in by_id)}",
+        f"- Metadata buildings with no electricity column: {len(set(by_id) - set(buildings))}",
+        f"- Long-form cells if unpivoted: {len(buildings) * n_rows}",
+        "",
+        "Electricity meters per site:",
+        "",
+        *[f"- {site}: {count}" for site, count in meters_per_site.most_common()],
+        "",
+        "## Weather",
+        "",
+        f"- Rows: {weather_rows}. Duplicate (site_id, timestamp) keys: {dup_keys}",
+        f"- Sites in metadata missing from weather: {sorted(set(sites) - set(weather_sites))}",
+        f"- Sites in weather missing from metadata: {sorted(set(weather_sites) - set(sites))}",
+        "",
+        "Nulls and ranges:",
+        "",
+        *[
+            f"- {column}: nulls {weather_nulls[column]}, min {weather_min.get(column)}, max {weather_max.get(column)}"
+            for column in numeric_cols
+        ],
+        "",
+        f"- cloudCoverage value counts: {dict(cloud_values)}",
+        f"- negative precipitation cells: {dict(precip_neg)}",
+        "",
+        "Weather rows short of 17544:",
+        "",
+        *[
+            f"- {site}: {count} rows, short {17544 - count}"
+            for site, count in sorted(weather_sites.items(), key=lambda item: item[1])
+            if count != 17544
+        ],
+        "",
+        "Unit: the electricity file has no unit column. The published description calls the readings kWh. This profile does not re-derive the unit.",
+        "",
+    ]
+    out = ROOT / "docs" / "profile.md"
+    out.parent.mkdir(exist_ok=True)
+    out.write_text("\n".join(lines))
+    print(f"wrote {out}")
+
+
+if __name__ == "__main__":
+    main()
